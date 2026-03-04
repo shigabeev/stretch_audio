@@ -32,21 +32,32 @@ output = time_stretch_multichannel(stereo, rate=1.25, sample_rate=44100)
 
 | Parameter | Default | Description |
 |---|---|---|
-| `rate` | — | Stretch ratio. `>1` = slower, `<1` = faster |
+| `rate` | — | Stretch ratio. `>1` = slower, `<1` = faster. Clamped to `[1/16, 16]` in the engine. |
 | `sample_rate` | `44100` | Audio sample rate in Hz |
-| `n_fft` | `2048` | FFT window size (power of two). Larger → better quality, more CPU |
-| `hop_length` | `n_fft // 4` | Analysis hop (75% overlap) |
-| `transient_sensitivity` | `1.0` | `0` = pure phase vocoder, higher = more transient locking |
+| `n_fft` | auto | FFT window size (power of two). Auto-selected from `sample_rate` to target ~46 ms (2048 at 44100 Hz). Pass explicitly to override. |
+| `hop_length` | `n_fft // 4` | Analysis hop — 75% overlap, matching the engine's hardcoded `hop_divisor = 4` |
+| `transient_sensitivity` | `1.0` | `0` = pure phase vocoder, higher = more transient locking. Engine modes: Music = 1.0, Speech = 0.5, Off = 0.0 |
 
 ## Algorithm
 
-The implementation matches the **Transient-Aware Phase Vocoder with Spectral Peak Locking** used in Audition's Omega engine:
+The implementation matches the **Transient-Aware Phase Vocoder (TAPV)** used in Audition's Omega engine:
 
-1. **STFT analysis** — Hanning window, 75% overlap
-2. **Transient detection** — magnitude-weighted spectral flux with adaptive median threshold and NMS (`TransientsInfo::DetectTransientsOfPowerSpectrum` + `DiscardWeakerBlocks`)
-3. **Phase-locked phase vocoder** — for tonal frames, spectral peaks are found and each bin's phase is re-anchored to its nearest peak every frame (Laroche & Dolson 1999), eliminating inter-partial phase drift. For transient frames the accumulator is reset to raw analysis phase, preserving attack shape exactly. (`OmegaEngineImpl::ScheduleGranules`, `Pitch::AnalyzePitch`)
-4. **WOLA synthesis** — IFFT + weighted overlap-add with post-hoc envelope normalisation, giving correct amplitude at any stretch ratio (`DispatchOLA`, `PasteCurrentGranule`, `Paster::ComputeWindowGain`)
+1. **STFT analysis** — periodic Hanning window, 75% overlap (`PrecomputeWindows`)
+2. **Transient detection** — positive spectral flux on the power spectrum with an adaptive local-mean threshold and non-maximum suppression (`TransientsInfo::DetectTransientsOfPowerSpectrum` + `DiscardWeakerBlocks`)
+3. **Phase vocoder** — for tonal frames, instantaneous frequency is estimated per bin and the phase accumulator is advanced by `true_freq × synthesis_hop`. For transient frames the accumulator is reset to the raw analysis phase, preserving attack shape exactly. (`OmegaEngineImpl::ScheduleGranules`)
+4. **Overlap-add synthesis** — IFFT + pre-normalised synthesis window + OLA (`DispatchOLA`, `PasteCurrentGranule`)
 5. **Polyphase resampling** — exact output length via sinc resampling (`OmegaEngineImpl::ResampleOutput`)
+
+### Auto window sizing
+
+The engine internally precomputes **32 log-spaced window sizes** from ~1 ms to ~100 ms and selects adaptively per frame. The fixed-window PV here targets ~46 ms — wide enough for good frequency resolution, narrow enough to avoid temporal smearing. `n_fft` scales with `sample_rate`:
+
+| Sample rate | Default `n_fft` | Window length |
+|---|---|---|
+| 22050 Hz | 1024 | 46 ms |
+| 44100 Hz | 2048 | 46 ms |
+| 48000 Hz | 2048 | 43 ms |
+| 96000 Hz | 4096 | 43 ms |
 
 ## Development
 
